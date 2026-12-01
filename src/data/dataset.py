@@ -110,6 +110,113 @@ def letterbox_resize(
     return padded_img, padded_mask, transform_info
 
 
+def defect_focused_crop(
+    image: np.ndarray,
+    mask: Optional[np.ndarray] = None,
+    target_size: Tuple[int, int] = (640, 640),
+    target_classes: Optional[List[str]] = None,
+    class_names: Optional[List[str]] = None,
+    defect_crop_prob: float = 0.75,
+    pad_value: int = 0,
+    rng: Optional[random.Random] = None,
+) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, Any]]:
+    """
+    Extracts a native-resolution (or zero-padded if smaller) crop of `target_size`
+    focused on positive pixels of target defect classes without interpolation or
+    mask corruption.
+
+    Identical (y1:y2, x1:x2) slicing is applied to both `image` and `mask` to
+    guarantee exact pixel-for-pixel alignment across all 19 channels.
+    """
+    th, tw = int(target_size[0]), int(target_size[1])
+    orig_h, orig_w = image.shape[:2]
+    r = rng if rng is not None else random
+
+    # Pad symmetrically if either dimension is smaller than target crop size
+    # (zero padding preserves aspect ratio and avoids interpolation artifacts on binary masks)
+    pad_top = max(0, (th - orig_h) // 2)
+    pad_bottom = max(0, th - orig_h - pad_top)
+    pad_left = max(0, (tw - orig_w) // 2)
+    pad_right = max(0, tw - orig_w - pad_left)
+
+    if pad_top > 0 or pad_bottom > 0 or pad_left > 0 or pad_right > 0:
+        work_img = cv2.copyMakeBorder(
+            image, pad_top, pad_bottom, pad_left, pad_right,
+            borderType=cv2.BORDER_CONSTANT, value=(pad_value, pad_value, pad_value),
+        )
+        if mask is not None:
+            work_mask = np.pad(
+                mask,
+                ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
+                mode="constant",
+                constant_values=0,
+            )
+        else:
+            work_mask = None
+    else:
+        work_img = image
+        work_mask = mask
+
+    work_h, work_w = work_img.shape[:2]
+    max_y1 = max(0, work_h - th)
+    max_x1 = max(0, work_w - tw)
+
+    crop_mode_used = "random"
+    anchor_class = None
+    y1 = r.randint(0, max_y1) if max_y1 > 0 else 0
+    x1 = r.randint(0, max_x1) if max_x1 > 0 else 0
+
+    if work_mask is not None and r.random() < float(defect_crop_prob):
+        all_names = list(class_names) if class_names is not None else list(DACL10K_CLASSES)
+        name_to_idx = {name: idx for idx, name in enumerate(all_names)}
+        if target_classes:
+            candidate_indices = [name_to_idx[c] for c in target_classes if c in name_to_idx]
+        else:
+            candidate_indices = list(range(work_mask.shape[2]))
+
+        # Find which target classes have positive pixels in this image
+        present_indices = [c_idx for c_idx in candidate_indices if np.any(work_mask[:, :, c_idx] > 0)]
+        # Fallback to any positive class if none of the priority target_classes are present
+        if not present_indices and target_classes:
+            present_indices = [c_idx for c_idx in range(work_mask.shape[2]) if np.any(work_mask[:, :, c_idx] > 0)]
+
+        if present_indices:
+            chosen_idx = r.choice(present_indices)
+            anchor_class = all_names[chosen_idx] if chosen_idx < len(all_names) else str(chosen_idx)
+            coords = np.argwhere(work_mask[:, :, chosen_idx] > 0)
+            py, px = coords[r.randrange(len(coords))]
+
+            # Bound crop origin so (py, px) is guaranteed to fall inside [y1, y1+th) x [x1, x1+tw)
+            y1_low = max(0, int(py) - th + 1)
+            y1_high = min(max_y1, int(py))
+            x1_low = max(0, int(px) - tw + 1)
+            x1_high = min(max_x1, int(px))
+
+            y1 = r.randint(y1_low, y1_high) if y1_high > y1_low else y1_low
+            x1 = r.randint(x1_low, x1_high) if x1_high > x1_low else x1_low
+            crop_mode_used = "defect_focused"
+
+    crop_img = np.ascontiguousarray(work_img[y1 : y1 + th, x1 : x1 + tw])
+    crop_mask = np.ascontiguousarray(work_mask[y1 : y1 + th, x1 : x1 + tw]) if work_mask is not None else None
+
+    transform_info = {
+        "mode": "defect_focused_crop",
+        "crop_mode_used": crop_mode_used,
+        "anchor_class": anchor_class,
+        "orig_h": orig_h,
+        "orig_w": orig_w,
+        "pad_top": pad_top,
+        "pad_bottom": pad_bottom,
+        "pad_left": pad_left,
+        "pad_right": pad_right,
+        "crop_y1": int(y1),
+        "crop_x1": int(x1),
+        "crop_h": th,
+        "crop_w": tw,
+    }
+    return crop_img, crop_mask, transform_info
+
+
 class DACL10KDataset(Dataset):
     """
     DACL10K-v2 Multi-Label Semantic Segmentation Dataset.
@@ -127,6 +234,9 @@ class DACL10KDataset(Dataset):
         max_samples: Optional[int] = None,
         sample_filenames: Optional[List[str]] = None,
         return_metadata: bool = False,
+        crop_mode: str = "letterbox",
+        defect_crop_prob: float = 0.75,
+        defect_crop_classes: Optional[List[str]] = None,
     ):
         """
         Args:
@@ -146,6 +256,11 @@ class DACL10KDataset(Dataset):
         self.classes = classes if classes is not None else list(DACL10K_CLASSES)
         self.augment = augment
         self.return_metadata = return_metadata
+        self.crop_mode = str(crop_mode or "letterbox")
+        if self.crop_mode not in ("letterbox", "defect_focused_crop"):
+            raise ValueError(f"Unsupported crop_mode '{self.crop_mode}'. Expected 'letterbox' or 'defect_focused_crop'.")
+        self.defect_crop_prob = float(defect_crop_prob)
+        self.defect_crop_classes = list(defect_crop_classes) if defect_crop_classes is not None else None
 
         self.mask_converter = MaskConverter(class_names=self.classes)
         self.num_classes = len(self.classes)
@@ -256,10 +371,20 @@ class DACL10KDataset(Dataset):
             metadata["is_empty"] = True
             metadata["classes_present"] = []
 
-        # Geometry preservation via Letterbox resize
-        padded_img, padded_mask, t_info = letterbox_resize(
-            image_rgb, mask_np, target_size=self.target_size
-        )
+        # Spatial preparation: native-resolution defect-focused crop (train) or letterbox resize
+        if self.crop_mode == "defect_focused_crop":
+            padded_img, padded_mask, t_info = defect_focused_crop(
+                image_rgb,
+                mask_np,
+                target_size=self.target_size,
+                target_classes=self.defect_crop_classes,
+                class_names=self.classes,
+                defect_crop_prob=self.defect_crop_prob,
+            )
+        else:
+            padded_img, padded_mask, t_info = letterbox_resize(
+                image_rgb, mask_np, target_size=self.target_size
+            )
         metadata["transform_info"] = t_info
 
         # Augmentation (training split only)
@@ -438,6 +563,71 @@ def compute_rare_class_sampling_weights(
     return weights, presence_matrix, summary
 
 
+def build_internal_train_dev_split(
+    root_dir: Union[str, Path],
+    dev_fraction: float = 0.15,
+    seed: int = 42,
+) -> Tuple[List[str], List[str]]:
+    """
+    Deterministically partitions the official 'train' split into disjoint
+    internal-train and internal-dev filename lists, stratified by the rarest
+    present class in each image so rare defect classes are balanced.
+    Does not touch the official 'validation' or 'testdev' splits.
+    """
+    root_path = Path(root_dir)
+    image_dir = root_path / "images" / "train"
+    anno_dir = root_path / "annotations" / "train"
+    if not image_dir.exists() or not anno_dir.exists():
+        raise FileNotFoundError(f"Training split directories not found under {root_path}")
+
+    all_images = {p.stem: p for p in image_dir.glob("*.jpg")}
+    all_annos = {p.stem: p for p in anno_dir.glob("*.json")}
+    common_stems = sorted(set(all_images.keys()) & set(all_annos.keys()))
+    if not common_stems:
+        raise RuntimeError(f"No matching image-annotation pairs found in {image_dir}")
+
+    # Count class frequencies across train annotations to determine rarity order
+    class_counts: Dict[str, int] = {c: 0 for c in DACL10K_CLASSES}
+    stem_labels: Dict[str, set] = {}
+    for stem in common_stems:
+        try:
+            with open(all_annos[stem], "r", encoding="utf-8") as f:
+                data = json.load(f)
+            labels = {s.get("label") for s in data.get("shapes", []) if s.get("label") in class_counts}
+        except Exception:
+            labels = set()
+        stem_labels[stem] = labels
+        for lbl in labels:
+            class_counts[lbl] += 1
+
+    # Assign each image to a stratum based on its rarest present class (or "__empty__")
+    strata: Dict[str, List[str]] = {}
+    for stem in common_stems:
+        labels = stem_labels[stem]
+        if not labels:
+            key = "__empty__"
+        else:
+            key = min(labels, key=lambda l: (class_counts.get(l, 0), l))
+        strata.setdefault(key, []).append(stem)
+
+    rng = random.Random(seed)
+    train_stems: List[str] = []
+    dev_stems: List[str] = []
+
+    for key in sorted(strata.keys()):
+        group = list(strata[key])
+        rng.shuffle(group)
+        n_dev = int(round(len(group) * float(dev_fraction)))
+        if len(group) > 1 and dev_fraction > 0:
+            n_dev = max(1, min(len(group) - 1, n_dev))
+        dev_stems.extend(group[:n_dev])
+        train_stems.extend(group[n_dev:])
+
+    train_stems.sort()
+    dev_stems.sort()
+    return train_stems, dev_stems
+
+
 def create_dataloaders(
     root_dir: Union[str, Path],
     target_size: Tuple[int, int] = (512, 512),
@@ -448,28 +638,41 @@ def create_dataloaders(
     max_train_samples: Optional[int] = None,
     max_val_samples: Optional[int] = None,
     sampling_cfg: Optional[Dict[str, Any]] = None,
+    split_cfg: Optional[Dict[str, Any]] = None,
+    crop_cfg: Optional[Dict[str, Any]] = None,
 ) -> Tuple[DataLoader, DataLoader]:
     """
     Factory function to build training and validation DataLoaders.
-    Supports optional rare-class oversampling for training via WeightedRandomSampler.
-    Validation loader remains strictly unweighted, without replacement or augmentation.
-    
-    Args:
-        root_dir: DACL10K-v2 dataset root path.
-        target_size: (H, W) model resolution.
-        batch_size: Mini-batch size.
-        num_workers: Number of worker processes.
-        seed: Random seed for worker initialization.
-        pin_memory: PyTorch pin_memory flag.
-        max_train_samples: Optional subset limit for training.
-        max_val_samples: Optional subset limit for validation.
-        sampling_cfg: Optional configuration dictionary for rare-class sampling.
-        
-    Returns:
-        Tuple of (train_loader, val_loader).
+    Supports optional rare-class oversampling, defect-focused cropping (train only),
+    and deterministic internal train/dev splitting (without leaking official validation).
+    Validation loader remains strictly unweighted, without replacement, augmentation, or random cropping.
     """
     g = torch.Generator()
     g.manual_seed(seed)
+
+    split_mode = str((split_cfg or {}).get("mode", "official"))
+    train_filenames = None
+    val_filenames = None
+    val_split_name = "validation"
+
+    if split_mode == "internal_dev":
+        dev_fraction = float((split_cfg or {}).get("dev_fraction", 0.15))
+        split_seed = int((split_cfg or {}).get("seed", seed))
+        train_filenames, val_filenames = build_internal_train_dev_split(
+            root_dir=root_dir,
+            dev_fraction=dev_fraction,
+            seed=split_seed,
+        )
+        val_split_name = "train"
+        logger.info(
+            f"Using deterministic internal train/dev split (dev_fraction={dev_fraction}, seed={split_seed}): "
+            f"{len(train_filenames)} internal-train / {len(val_filenames)} internal-dev."
+        )
+
+    crop_cfg = crop_cfg or {}
+    train_crop_mode = str(crop_cfg.get("mode", "letterbox"))
+    defect_crop_prob = float(crop_cfg.get("defect_crop_prob", 0.75))
+    defect_crop_classes = crop_cfg.get("target_classes", None)
 
     train_dataset = DACL10KDataset(
         root_dir=root_dir,
@@ -477,14 +680,20 @@ def create_dataloaders(
         target_size=target_size,
         augment=True,
         max_samples=max_train_samples,
+        sample_filenames=train_filenames,
+        crop_mode=train_crop_mode,
+        defect_crop_prob=defect_crop_prob,
+        defect_crop_classes=defect_crop_classes,
     )
 
     val_dataset = DACL10KDataset(
         root_dir=root_dir,
-        split="validation",
+        split=val_split_name,
         target_size=target_size,
         augment=False,
         max_samples=max_val_samples,
+        sample_filenames=val_filenames,
+        crop_mode="letterbox",
     )
 
     # Configure training sampler if enabled

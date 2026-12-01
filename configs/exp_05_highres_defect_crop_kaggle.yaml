@@ -1,0 +1,96 @@
+# Experiment 05 (Kaggle): 640x640 High-Resolution Defect-Focused Crop Training
+# Purpose: Address thin-defect (Crack, Cavity, ExposedRebars, Spalling, Rockpocket, WConccor)
+# downscaling loss by training at 640x640 native-resolution defect-focused crops.
+#
+# Leakage Prevention: Uses a deterministic 85/15 stratified internal split of the official
+# 'train' partition (5,895 internal-train / 1,040 internal-dev, seed=42). The 975-image
+# official 'validation' split is reserved strictly for a single frozen final evaluation.
+
+dataset:
+  name: "DACL10K-v2"
+  # Default Kaggle input mount path (Exp_05_Kaggle_Training.ipynb auto-resolves actual slug)
+  root_dir: "/kaggle/input/dacl10k-v2-devphase"
+  splits:
+    train_images: "images/train"
+    train_annotations: "annotations/train"
+    val_images: "images/validation"
+    val_annotations: "annotations/validation"
+    testdev_images: "images/testdev"
+  split_cfg:
+    mode: "internal_dev"
+    dev_fraction: 0.15
+    seed: 42
+  crop_cfg:
+    mode: "defect_focused_crop"
+    defect_crop_prob: 0.75
+    target_classes:
+      - Crack
+      - Cavity
+      - ExposedRebars
+      - Spalling
+      - Rockpocket
+      - WConccor
+  num_classes: 19
+  classes:
+    - ACrack
+    - Bearing
+    - Cavity
+    - Crack
+    - Drainage
+    - EJoint
+    - Efflorescence
+    - ExposedRebars
+    - Graffiti
+    - Hollowareas
+    - JTape
+    - PEquipment
+    - Restformwork
+    - Rockpocket
+    - Rust
+    - Spalling
+    - WConccor
+    - Weathering
+    - Wetspot
+
+model:
+  architecture: "DeepLabV3Plus"
+  encoder_name: "resnet34"
+  encoder_weights: "imagenet"
+  in_channels: 3
+  num_classes: 19
+
+loss:
+  type: "combined_bce_dice"
+  bce_weight: 1.0
+  dice_weight: 1.0
+  use_pos_weight: false
+
+sampling:
+  enabled: false
+
+training:
+  image_size: [640, 640]
+  batch_size: 4
+  grad_accum_steps: 2     # Effective batch size = 8 for Kaggle T4 (15-16 GB VRAM)
+  num_workers: 2
+  epochs: 20
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  optimizer: "AdamW"
+  scheduler: "cosine"
+  gradient_clip: 1.0
+  amp: true               # FP16 mixed precision for 640x640 on T4 GPU
+  seed: 42
+  device: "cuda"
+  threshold: 0.5
+  best_metric: "val_miou"
+
+external_backup:
+  enabled: true
+  backend: "kaggle_dataset"
+  dataset_slug: "edkundan/bridge-ai-exp05-checkpoints"
+  dataset_title: "Bridge AI Exp 05 Checkpoints"
+
+experiment:
+  name: "exp_05_highres_defect_crop"
+  output_dir: "/kaggle/working/experiments/exp_05_highres_defect_crop"

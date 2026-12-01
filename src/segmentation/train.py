@@ -40,6 +40,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, ReduceLROnPlateau
 from tqdm import tqdm
 
 from src.data.dataset import DACL10K_CLASSES, create_dataloaders
+from src.segmentation.checkpoint_backup import sync_experiment_backup
 from src.segmentation.evaluate import SegmentationEvaluator
 from src.segmentation.losses import create_loss_function
 from src.segmentation.model import BridgeSegmentationModel
@@ -351,6 +352,8 @@ def train(
     num_workers = int(train_cfg.get("num_workers", 2))
 
     sampling_cfg = config.get("sampling", {})
+    split_cfg = dataset_cfg.get("split_cfg", {})
+    crop_cfg = dataset_cfg.get("crop_cfg", {})
     train_loader, val_loader = create_dataloaders(
         root_dir=root_dir,
         target_size=image_size,
@@ -360,6 +363,8 @@ def train(
         max_train_samples=max_train_samples,
         max_val_samples=max_val_samples,
         sampling_cfg=sampling_cfg,
+        split_cfg=split_cfg,
+        crop_cfg=crop_cfg,
     )
 
     # Log and export expected sampling distribution if rare-class sampling is active
@@ -694,6 +699,11 @@ def train(
             else:
                 all_metrics_df = per_class_df
             all_metrics_df.to_csv(history_csv_path, index=False)
+
+        # Durable external backup after every completed epoch (if enabled)
+        backup_cfg = config.get("external_backup", {})
+        if backup_cfg.get("enabled", False):
+            sync_experiment_backup(exp_dir=exp_dir, backup_cfg=backup_cfg, epoch=epoch)
 
     total_time = time.time() - start_time
 
