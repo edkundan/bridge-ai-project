@@ -107,6 +107,20 @@ def _capture_rng_states() -> Dict[str, Any]:
     return states
 
 
+def _validate_rng_tensor(tensor: Any, label: str) -> torch.Tensor:
+    """Validates that an RNG state is a non-empty 1D CPU torch.uint8 (ByteTensor)."""
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"Expected torch.Tensor for {label} RNG state, got {type(tensor).__name__}")
+    cpu_tensor = tensor.detach().cpu() if tensor.device.type != "cpu" else tensor
+    if cpu_tensor.dtype != torch.uint8:
+        raise TypeError(f"Expected torch.uint8 dtype for {label} RNG state, got {cpu_tensor.dtype}")
+    if cpu_tensor.ndim != 1 or cpu_tensor.numel() == 0:
+        raise ValueError(
+            f"Expected non-empty 1D tensor for {label} RNG state, got shape {tuple(cpu_tensor.shape)}"
+        )
+    return cpu_tensor
+
+
 def _restore_rng_states(states: Optional[Dict[str, Any]]) -> None:
     """Restores RNG states when present in a resume checkpoint."""
     if not states:
@@ -116,9 +130,30 @@ def _restore_rng_states(states: Optional[Dict[str, Any]]) -> None:
     if "numpy_random" in states:
         np.random.set_state(states["numpy_random"])
     if "torch_cpu" in states:
-        torch.set_rng_state(states["torch_cpu"])
+        cpu_rng = _validate_rng_tensor(states["torch_cpu"], "torch_cpu")
+        torch.set_rng_state(cpu_rng)
     if "torch_cuda_all" in states and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(states["torch_cuda_all"])
+        cuda_states = states["torch_cuda_all"]
+        if not isinstance(cuda_states, (list, tuple)):
+            raise TypeError(f"Expected list/tuple for torch_cuda_all RNG states, got {type(cuda_states).__name__}")
+        validated_cuda = [
+            _validate_rng_tensor(s, f"torch_cuda_all[{i}]")
+            for i, s in enumerate(cuda_states)
+        ]
+        torch.cuda.set_rng_state_all(validated_cuda)
+
+
+def _move_optimizer_state_to_device(optimizer: torch.optim.Optimizer, device: torch.device) -> None:
+    """Moves all restored optimizer state tensors to the target device and verifies placement."""
+    for param_state in optimizer.state.values():
+        for k, v in param_state.items():
+            if isinstance(v, torch.Tensor):
+                moved = v.to(device)
+                if moved.device.type != device.type:
+                    raise RuntimeError(
+                        f"Optimizer state tensor '{k}' on {moved.device}, expected {device}"
+                    )
+                param_state[k] = moved
 
 
 def train_one_epoch(
@@ -413,8 +448,11 @@ def train(
 
     resumed = False
     if resume_path is not None and os.path.exists(resume_path):
-        logger.info(f"Resuming training from checkpoint: {resume_path}")
-        chk = torch.load(resume_path, map_location=device)
+        logger.info(f"Resuming training from trusted checkpoint: {resume_path}")
+        # Always load trusted full-training resume checkpoints to CPU first so
+        # CPU RNG states remain CPU ByteTensors and optimizer states can be
+        # explicitly moved to the target device.
+        chk = torch.load(resume_path, map_location="cpu", weights_only=False)
         model_state = chk.get("model_state_dict", chk.get("model_state"))
         if model_state is None:
             model_state = chk
@@ -423,7 +461,8 @@ def train(
         opt_state = chk.get("optimizer_state_dict", chk.get("optimizer_state"))
         if opt_state is not None:
             optimizer.load_state_dict(opt_state)
-            logger.info("Optimizer state restored successfully.")
+            _move_optimizer_state_to_device(optimizer, device)
+            logger.info(f"Optimizer state restored and verified on device: {device}.")
         else:
             logger.warning("No optimizer state found in checkpoint. Optimizer re-initialized from current learning rate.")
 
@@ -454,7 +493,7 @@ def train(
     if not resumed and pretrained_path:
         if os.path.exists(pretrained_path):
             logger.info(f"Loading pretrained weights (fresh optimizer/scheduler) from: {pretrained_path}")
-            chk = torch.load(pretrained_path, map_location=device)
+            chk = torch.load(pretrained_path, map_location="cpu", weights_only=True)
             model_state = chk.get("model_state_dict", chk.get("model_state", chk))
             model.load_state_dict(model_state, strict=True)
             logger.info("Pretrained weights loaded successfully.")
