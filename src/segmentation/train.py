@@ -79,11 +79,46 @@ def select_device(preferred_device: str = "auto") -> torch.device:
 
 
     if torch.cuda.is_available():
-        logger.info(f"Selected NVIDIA CUDA device: {torch.cuda.get_device_name(0)}")
+        gpu_name = torch.cuda.get_device_name(0)
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        logger.info(f"Selected NVIDIA CUDA device: {gpu_name} ({vram_gb:.2f} GB VRAM)")
         return torch.device("cuda")
 
     logger.info("Using standard CPU device.")
     return torch.device("cpu")
+
+
+def _atomic_torch_save(payload: Dict[str, Any], target_path: Path) -> None:
+    """Atomically writes a checkpoint via a temporary file and os.replace."""
+    tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, target_path)
+
+
+def _capture_rng_states() -> Dict[str, Any]:
+    """Captures Python, NumPy, and PyTorch RNG states for reproducible resume."""
+    states: Dict[str, Any] = {
+        "python_random": random.getstate(),
+        "numpy_random": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        states["torch_cuda_all"] = torch.cuda.get_rng_state_all()
+    return states
+
+
+def _restore_rng_states(states: Optional[Dict[str, Any]]) -> None:
+    """Restores RNG states when present in a resume checkpoint."""
+    if not states:
+        return
+    if "python_random" in states:
+        random.setstate(states["python_random"])
+    if "numpy_random" in states:
+        np.random.set_state(states["numpy_random"])
+    if "torch_cpu" in states:
+        torch.set_rng_state(states["torch_cpu"])
+    if "torch_cuda_all" in states and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(states["torch_cuda_all"])
 
 
 def train_one_epoch(
@@ -94,31 +129,38 @@ def train_one_epoch(
     device: torch.device,
     epoch: int,
     grad_clip: Optional[float] = 1.0,
+    scaler: Optional[Any] = None,
+    use_amp: bool = False,
+    grad_accum_steps: int = 1,
 ) -> float:
-    """Runs a single training epoch."""
+    """Runs a single training epoch with optional CUDA FP16 AMP and gradient accumulation."""
     model.train()
     running_loss = 0.0
     total_batches = len(loader)
+    grad_accum_steps = max(1, int(grad_accum_steps))
+    amp_enabled = bool(use_amp and device.type == "cuda")
 
+    optimizer.zero_grad(set_to_none=True)
     pbar = tqdm(loader, desc=f"Epoch {epoch:03d} [Train]", leave=False)
     for batch_idx, (images, masks) in enumerate(pbar):
         images = images.to(device, non_blocking=True)
         masks = masks.to(device, non_blocking=True)
 
-        optimizer.zero_grad()
-
         try:
-            logits = model(images)
-            loss = criterion(logits, masks)
+            with torch.amp.autocast("cuda", enabled=amp_enabled):
+                logits = model(images)
+                loss = criterion(logits, masks)
         except RuntimeError as e:
             err_msg = str(e).lower()
             if "out of memory" in err_msg or "mps backend out of memory" in err_msg or "cannot allocate" in err_msg:
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
                 logger.error(
                     "\n\n[FATAL OOM ERROR]: Ran out of memory during forward pass!\n"
                     "Remediation actions:\n"
-                    "1. Lower batch_size in configs/training.yaml (e.g., from 4 to 2 or 1).\n"
-                    "2. Reduce image_size (e.g., from [512, 512] to [384, 384] or [256, 256]).\n"
-                    "3. Reduce num_workers to 0 or 1.\n"
+                    "1. Lower batch_size and increase grad_accum_steps in config.\n"
+                    "2. Enable training.amp: true on CUDA.\n"
+                    "3. Reduce image_size or num_workers.\n"
                 )
             raise e
 
@@ -128,12 +170,25 @@ def train_one_epoch(
                 f"Non-finite loss encountered at epoch {epoch}, batch {batch_idx}: loss={loss.item()}"
             )
 
-        loss.backward()
+        scaled_loss = loss / grad_accum_steps
+        if scaler is not None and amp_enabled:
+            scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
 
-        if grad_clip is not None and grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
-
-        optimizer.step()
+        is_step_boundary = ((batch_idx + 1) % grad_accum_steps == 0) or ((batch_idx + 1) == total_batches)
+        if is_step_boundary:
+            if scaler is not None and amp_enabled:
+                if grad_clip is not None and grad_clip > 0:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                if grad_clip is not None and grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+                optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
 
         running_loss += loss.item()
         pbar.set_postfix({"batch_loss": f"{loss.item():.4f}"})
@@ -340,6 +395,10 @@ def train(
 
     total_epochs = override_epochs if override_epochs is not None else int(train_cfg.get("epochs", 30))
     scheduler = CosineAnnealingLR(optimizer, T_max=total_epochs, eta_min=1e-6)
+    use_amp = bool(train_cfg.get("amp", device.type == "cuda")) and device.type == "cuda"
+    grad_accum_steps = int(train_cfg.get("grad_accum_steps", 1))
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None
+    logger.info(f"AMP FP16 enabled: {use_amp} | Gradient accumulation steps: {grad_accum_steps}")
 
     # Resume from checkpoint if specified
     start_epoch = 1
@@ -372,6 +431,13 @@ def train(
         if sched_state is not None and scheduler is not None:
             scheduler.load_state_dict(sched_state)
             logger.info("Scheduler state restored successfully.")
+
+        scaler_state = chk.get("scaler_state_dict")
+        if scaler_state is not None and scaler is not None:
+            scaler.load_state_dict(scaler_state)
+            logger.info("AMP GradScaler state restored successfully.")
+
+        _restore_rng_states(chk.get("rng_states"))
 
         start_epoch = chk.get("epoch", 0) + 1
         best_miou = chk.get("best_miou", chk.get("best_val_miou", 0.0))
@@ -420,6 +486,9 @@ def train(
             device=device,
             epoch=epoch,
             grad_clip=grad_clip,
+            scaler=scaler,
+            use_amp=use_amp,
+            grad_accum_steps=grad_accum_steps,
         )
 
         # Record and log actual sampled exposure if recording sampler is active
@@ -527,7 +596,7 @@ def train(
         if is_best:
             best_miou = val_miou_all
             best_checkpoint_path = checkpoint_dir / "best_model.pth"
-            torch.save({
+            _atomic_torch_save({
                 "epoch": epoch,
                 "model_state_dict": model.state_dict(),
                 "model_state": model.state_dict(),
@@ -541,9 +610,9 @@ def train(
             }, best_checkpoint_path)
             logger.info(f"[*] New best model saved to: {best_checkpoint_path} (mIoU: {best_miou:.4f}, Val Loss: {val_loss:.4f})")
 
-        # Save latest resume checkpoint
+        # Save latest resume checkpoint atomically
         latest_checkpoint_path = checkpoint_dir / "latest_checkpoint.pth"
-        torch.save({
+        _atomic_torch_save({
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
             "model_state": model.state_dict(),
@@ -551,6 +620,8 @@ def train(
             "optimizer_state": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
             "scheduler_state": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
+            "rng_states": _capture_rng_states(),
             "best_miou": best_miou,
             "best_val_miou": best_miou,
             "val_miou": val_miou_all,
