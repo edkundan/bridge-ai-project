@@ -1,0 +1,80 @@
+# Experiment 04 (Kaggle): Matched 20-Epoch Unweighted Continuation Control
+# Purpose: Isolate additional training epochs (+5 epochs from Baseline Epoch 15)
+# from channel-level class weighting (Exp 02) and rare-class oversampling (Exp 03).
+#
+# Initialization: Loads ONLY model_state_dict from the recovered Epoch 15
+# baseline checkpoint (0.3384 mIoU) attached as a PRIVATE Kaggle dataset,
+# with a FRESH AdamW optimizer (lr=5e-5) and FRESH CosineAnnealingLR (T_max=5).
+# Do NOT pass --resume on the baseline checkpoint.
+
+dataset:
+  name: "DACL10K-v2"
+  # Default Kaggle input mount path (Exp_04_Kaggle_Training.ipynb auto-resolves actual slug)
+  root_dir: "/kaggle/input/dacl10k-v2-devphase"
+  splits:
+    train_images: "images/train"
+    train_annotations: "annotations/train"
+    val_images: "images/validation"
+    val_annotations: "annotations/validation"
+    testdev_images: "images/testdev"
+  num_classes: 19
+  classes:
+    - ACrack
+    - Bearing
+    - Cavity
+    - Crack
+    - Drainage
+    - EJoint
+    - Efflorescence
+    - ExposedRebars
+    - Graffiti
+    - Hollowareas
+    - JTape
+    - PEquipment
+    - Restformwork
+    - Rockpocket
+    - Rust
+    - Spalling
+    - WConccor
+    - Weathering
+    - Wetspot
+
+model:
+  architecture: "DeepLabV3Plus"
+  encoder_name: "resnet34"
+  encoder_weights: "imagenet"
+  in_channels: 3
+  num_classes: 19
+  # Private Kaggle dataset containing the recovered Epoch 15 Baseline best_model.pth
+  pretrained_checkpoint: "/kaggle/input/bridge-ai-baseline-ep15/best_model.pth"
+
+loss:
+  # Isolated treatment difference vs. Exp 02: unweighted BCE + Soft Dice
+  type: "combined_bce_dice"
+  bce_weight: 1.0
+  dice_weight: 1.0
+  use_pos_weight: false
+
+sampling:
+  enabled: false # Uniform random sampling (matched to Exp 02)
+
+training:
+  image_size: [512, 512]
+  batch_size: 8
+  grad_accum_steps: 1
+  num_workers: 2
+  epochs: 5
+  learning_rate: 0.00005  # Matched to Exp 02 fine-tuning LR (5e-5)
+  weight_decay: 0.0001
+  optimizer: "AdamW"
+  scheduler: "cosine"
+  gradient_clip: 1.0
+  amp: true               # Safe FP16 mixed precision on Kaggle T4 (set false for strict FP32 parity)
+  seed: 42
+  device: "cuda"
+  threshold: 0.5
+  best_metric: "val_miou"
+
+experiment:
+  name: "exp_04_unweighted_continuation_control"
+  output_dir: "/kaggle/working/experiments/exp_04_unweighted_continuation_control"
