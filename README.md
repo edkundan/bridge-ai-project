@@ -1,34 +1,34 @@
 # Bridge AI Project
 
-Research implementation for **multi-label semantic bridge defect segmentation, pixel-domain defect measurements, explainable visual inspection review prioritization, and explicit abstention from formal engineering maintenance decisions**.
+**Research prototype:** Explainable AI-Based Bridge Defect Severity Assessment and Risk-Based Maintenance Prioritization.
 
-**Status:** Research prototype, not a certified structural safety assessment or automated repair-decision system. This README supersedes an outdated Stage 0-only status.
+This repository implements multi-label bridge-image segmentation, pixel-domain defect measurements, explainable visual concern summaries, a provisional inspection review queue, and a Streamlit dashboard. **It does not issue certified structural condition ratings, repair orders, or maintenance deadlines.** Formal engineering maintenance priority is `NOT_ASSESSED` in the production reference policy; a separately labelled research simulation is not an engineering decision.
 
-## Implemented research stages
+## Implementation status
 
-- **Stage 0 — Dataset audit:** DACL10K-v2 development-phase inventory and class-imbalance checks.
-- **Stage 1 — Segmentation:** DeepLabV3+ (ResNet34), 19 independent sigmoid output channels; baseline and Experiments 02–05 with training/evaluation scripts and experiment-specific YAML configurations.
-- **Stage 2 — Defect measurements:** Pixel-area, connected components, bounding boxes and image-space geometry; **not calibrated millimetres**.
-- **Stage 3 — Explainable visual severity:** Rule-based observation-level descriptions, optical uncertainty and review flags; **not certified structural condition ratings**.
-- **Stage 4 — Inspection review queue:** Provisional ranking for human inspection; separate engineering maintenance output remains **NOT_ASSESSED** under production policy. Academic simulation mode is separately labelled.
-- **Stage 5 — Streamlit dashboard:** Saved-results demonstration without GPU and optional live inference **requiring a valid trained checkpoint**.
-- **Stage 6 — Qualitative evaluation and ranking sensitivity:** Scripts, figures and reports in `reports/`.
-- **Stage 8 — Model-improvement experiments:** Comparison notes and configurations in `reports/model_improvement/`.
+| Stage | Repository evidence |
+| --- | --- |
+| 0 — Dataset audit | `src/data/dataset_audit.py`, dataset reports |
+| 1 — Segmentation | `src/segmentation/`, `configs/`, training/evaluation scripts |
+| 2 — Pixel-domain measurements | `src/measurement/`, `tests/test_defect_measurement.py` |
+| 3 — Explainable visual severity | `src/measurement/severity.py`, `tests/test_explainable_severity.py` |
+| 4 — Inspection review prioritization / engineering abstention | `src/prioritization/`, `tests/test_maintenance_prioritization.py` |
+| 5 — Interactive dashboard | `app.py`, `src/dashboard/`, `tests/test_dashboard.py` |
+| 6–8 — Qualitative analysis, sensitivity, model comparisons | `reports/`, `scripts/`, experiment configurations |
 
-Implementation does **not** imply independent field validation, regulatory approval, or an untouched held-out test evaluation.
+**Status means code and supporting reports exist, not that an independent third party has reproduced all reported results.**
 
-## Dataset
+## Dataset and usage constraints
 
-**DACL10K-v2** (development phase, version 20230811), 19 classes:
-- 6,935 training images and annotations
-- 975 development-validation images and annotations
-- 1,012 testdev images without public annotations
+- Dataset: DACL10K-v2 development phase, version 20230811; 19 independent segmentation classes.
+- Images: 6,935 train, 975 development-validation, 1,012 testdev (testdev annotations unavailable in this dataset package).
+- Dataset licensing: **CC BY-NC 4.0**. Obtain the dataset from its authorized source and comply with attribution and noncommercial restrictions. This repository does not grant rights to the dataset or its images.
+- The dataset does **not** provide certified severity, structural risk, or maintenance-priority ground truth.
+- Physical crack width, length and damage depth **cannot** be inferred in millimetres from an uncalibrated image; the implemented image measurements are pixel-domain observations.
 
-The dataset is not redistributed here. Obtain it from its original provider and comply with its **CC BY-NC 4.0** terms. Configure local paths in `configs/*.yaml`; any absolute paths committed in historical experiment configs are environment-specific examples.
+## Environment
 
-## Environment and quick start
-
-Python **3.11** is recommended for the Streamlit environment. Install a platform-compatible PyTorch/Torchvision pair before the remaining packages where needed.
+Use Python **3.11** with compatible PyTorch and torchvision packages.
 
 ```bash
 python3.11 -m venv .venv
@@ -37,83 +37,75 @@ python -m pip install -r requirements.txt
 python -m pip install -r requirements-dashboard.txt
 ```
 
-**Saved-results demo** (no checkpoint needed, but demo assets must exist):
+Dependencies are specified with minimum versions rather than an exact locked environment. Record the Python, PyTorch, CUDA/CPU, and package versions used in any reproduction.
 
-```bash
-python -m streamlit run app.py
+## Dataset configuration
+
+Download DACL10K-v2 separately, then update `dataset.root_dir` in the YAML configuration you run. Some historical configs contain the original author's **local macOS, Colab, or Kaggle paths**; these are examples, not portable defaults.
+
+Expected structure:
+
+```text
+dacl10k_v2_devphase/
+  images/train/
+  images/validation/
+  images/testdev/
+  annotations/train/
+  annotations/validation/
 ```
 
-**Live model inference** requires a separately supplied trained checkpoint. If the checkpoint is missing, corrupt or fails to load, the pipeline raises an error rather than returning a misleading clean scan. Example:
+For the initial dataset audit:
 
 ```bash
-python -m src.segmentation.predict --image /path/to/inspection.jpg \
-  --checkpoint /path/to/verified_exp02_best_model.pth \
-  --output-dir outputs/predictions
+python src/data/dataset_audit.py --config configs/dataset.yaml
 ```
 
-The dashboard's live mode likewise requires a checkpoint path. Its saved-results mode is for demonstrations only.
+## Reproducing reported segmentation evaluation
 
-## Evaluation and reproducibility
+The reported frozen Experiment 02 model is configured in `configs/exp_02_sqrt_weighted_bcedice.yaml`. Its checkpoint is **not distributed in this Git repository** (`*.pth` is gitignored). A reviewer must obtain the exact trained checkpoint separately from the authors or rerun the documented training pipeline using the required baseline initialization checkpoint and licensed dataset. No public checkpoint download URL is currently documented.
 
-The repository contains code and reports, **not the trained `.pth` checkpoint files** (`.gitignore` excludes them). To reproduce reported metrics, you must obtain the exact checkpoint from the authors and the licensed DACL10K-v2 dataset, then verify checkpoint identity and matching configuration. **No public checkpoint download or cryptographic SHA-256 checksum is supplied in this repository as of this update.** Do not treat a random local `best_model.pth` as the published checkpoint.
-
-For the full 975-image **development-validation** split, run:
+Once you have the correct checkpoint and dataset:
 
 ```bash
 python scripts/evaluate_checkpoints.py \
-  --checkpoint /path/to/verified_exp02_best_model.pth \
+  --checkpoint /path/to/exp02/best_model.pth \
   --root-dir /path/to/dacl10k_v2_devphase \
   --output-dir reports/checkpoint_eval/exp02 \
-  --threshold 0.5 --device auto
+  --threshold 0.5 \
+  --batch-size 8 \
+  --device cpu
 ```
 
-The evaluator writes `eval_report.json` and `per_class_table.csv`. For the corresponding Experiment 02 configuration, see `configs/exp_02_sqrt_weighted_bcedice.yaml`. For full experiment comparability and limitations, see `reports/model_improvement/`.
+This script evaluates the full 975-image development-validation split unless `--max-samples` is explicitly provided. The metric is the arithmetic mean of 19 per-class IoUs. **The development-validation set was reused for historical experiment selection; results are not independent held-out test performance.**
 
-**Previously reported development-validation results (not independently rerun in this README update):**
+The project reports a baseline 33.84% macro mIoU, Experiment 02 35.42%, and Experiment 04 35.08% on the development-validation split; four-view test-time augmentation on frozen Experiment 02 was reported separately at 36.80%. These are **reported research results, not independently rerun or verified by this README update**. See `reports/model_improvement/` for comparability caveats. Experiment 05 is a separate 640×640 crop-based investigation and must not be treated as directly controlled evidence of cropping alone.
 
-| Variant | Macro mIoU | Qualification |
-| --- | ---: | --- |
-| Stage 1 baseline | 33.84% | 512×512 development-validation |
-| Exp 02 class-weighted fine-tuning | 35.42% | Frozen best checkpoint; 512×512 development-validation |
-| Exp 04 unweighted continuation control | 35.08% | 512×512 development-validation |
-| Exp 02 four-view flip TTA | 36.80% | Inference-time variant on reused development-validation |
-
-The same 975-image validation split was used repeatedly for model development; **these results are not independent held-out test estimates**. Exp 05's final reported result requires separate artifact/checkpoint verification before being advertised as reproducible. A 640×640 evaluation is not directly controlled against 512×512 runs.
-
-Run repository tests (dependencies and available demo fixtures required):
+## Dashboard
 
 ```bash
-python -m unittest discover -s tests -v
+python3.11 -m streamlit run app.py
 ```
 
-Some tests may skip when licensed dataset or private checkpoints are unavailable. This README update does **not** claim a new full test-suite pass.
+- **Saved-Results Demonstration**: view bundled previously generated outputs without a model checkpoint. Saved results are not new inference.
+- **End-to-End Live Inference**: supply a valid trained checkpoint. A missing or invalid checkpoint now produces an error rather than a misleading zero-defect result.
+- **Engineering context**: example inputs are illustrative; PE/SE verification is unchecked by default and requires deliberate confirmation. The production policy abstains from certified maintenance decisions.
 
-## Research safeguards
+## Tests
 
-- Geometry is in **pixels or image-area percentages**, not physical dimensions without calibration.
-- The inspection review queue is **not** a statutory maintenance or repair priority.
-- Production engineering maintenance output remains **`NOT_ASSESSED`**.
-- Research simulation mode must not be interpreted as certified professional assessment.
-- Dashboard PE/SE verification is **off by default**; user-entered text alone is not independent verification.
-- The system must **fail closed** on missing or invalid live-inference checkpoints.
+```bash
+python3.11 -m unittest discover -s tests -v
+```
 
-## Repository layout
+Some tests depend on locally available checkpoints, dataset files or bundled demonstration fixtures and may skip when those are absent. Run and record the test output in the target environment; a passing historical report is not evidence of a fresh CI run.
 
-- `src/data/` — dataset and audit utilities
-- `src/segmentation/` — training, inference and evaluation
-- `src/measurement/` — defect geometry and explainable visual severity
-- `src/prioritization/` — review queue and engineering abstention policies
-- `src/dashboard/`, `app.py` — Streamlit interface
-- `configs/` — training and dataset configurations
-- `scripts/` — evaluation, dashboard launch and experiment helpers
-- `tests/` — automated regression tests
-- `reports/` — research outputs and limitations
-- `demo_data/` — demonstration fixtures
+## Research integrity and limitations
 
-## Licensing and citation
+1. Segmentation output is not an engineering safety assessment.
+2. Optical model confidence is not calibrated structural risk.
+3. The provisional review queue is a human-inspection aid; the production maintenance decision remains `NOT_ASSESSED`.
+4. Development-validation reuse, absent independent engineer assessment, class imbalance, and the lack of publicly downloadable frozen checkpoints limit generalization and third-party reproducibility.
+5. Reviewers should inspect `reports/` and the associated manuscript for the exact experiment protocol, negative results, qualitative failures, and sensitivity analysis.
 
-The **DACL10K-v2 dataset** has its own CC BY-NC 4.0 license. That is **not** a declaration that all repository code is CC BY-NC 4.0; no separate repository-wide code license is provided here. Obtain permission before reusing code beyond rights granted by applicable law or a later repository license. Cite the DACL10K dataset publication and relevant original model/tool authors as applicable.
+## Repository code and dataset licensing
 
-**Repository:** https://github.com/edkundan/bridge-ai-project
-
-For publication, record a specific Git commit SHA and disclose checkpoint/data availability, evaluation split reuse, and lack of independent field validation.
+Dataset license: CC BY-NC 4.0 (see the dataset's own terms). A separate repository-wide source-code license has not been confirmed; **do not assume the dataset license automatically licenses the code**.
