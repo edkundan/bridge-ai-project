@@ -245,10 +245,23 @@ def run_live_pipeline(
     """
     h, w = image_rgb.shape[:2]
 
-    # 1. Obtain 19-channel probability maps
+    # 1. Obtain 19-channel probability maps.
+    # Explicit precomputed maps are allowed for deterministic tests/research demos.
+    # Live inference must NEVER silently turn a missing/failed model into a
+    # zero-defect ("clean") scan.
     if probability_maps is not None:
         probs = probability_maps
-    elif checkpoint_path and os.path.exists(checkpoint_path):
+    else:
+        if not checkpoint_path:
+            raise ValueError(
+                "Live inference requires a trained model checkpoint. "
+                "Use Saved-Results Demonstration mode for checkpoint-free examples."
+            )
+        if not Path(checkpoint_path).is_file():
+            raise FileNotFoundError(
+                f"Live inference checkpoint not found: {checkpoint_path}. "
+                "No inspection result was generated."
+            )
         try:
             from src.segmentation.predict import BridgeDefectPredictor
             predictor = BridgeDefectPredictor(
@@ -258,12 +271,12 @@ def run_live_pipeline(
             )
             pred_dict = predictor.predict_image(image_rgb, return_orig_size=True)
             probs = pred_dict["probability_maps"]
-        except Exception as e:
-            logger.error(f"Inference failed with checkpoint: {e}. Falling back to zero map.")
-            probs = np.zeros((19, h, w), dtype=np.float32)
-    else:
-        # Clean scan fallback when no checkpoint is supplied
-        probs = np.zeros((19, h, w), dtype=np.float32)
+        except Exception as exc:
+            logger.exception("Live inference failed; refusing to produce a clean-scan result")
+            raise RuntimeError(
+                "Live model inference failed. No inspection result was generated; "
+                "check the checkpoint, dependencies, and device."
+            ) from exc
 
     # 2. Stage 2: Geometric Measurement Pipeline
     meas_pipeline = DefectMeasurementPipeline(

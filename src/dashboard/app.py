@@ -62,7 +62,10 @@ st.set_page_config(
 def build_engineering_context_from_sidebar() -> Tuple[Optional[VerifiedEngineeringContext], bool]:
     """Builds VerifiedEngineeringContext from sidebar form inputs."""
     with st.sidebar.expander("🛠️ Verified Physical Engineering Context (Optional)", expanded=False):
-        st.caption("Provide physical engineering parameters verified by a licensed Professional Engineer (PE).")
+        st.caption(
+            "Research example fields are not verified measurements or certification. "
+            "Only enter independently verified engineering data."
+        )
         has_context = st.checkbox("Supply Verified Context Data", value=False)
         if not has_context:
             use_demo_policy = st.checkbox(
@@ -91,8 +94,15 @@ def build_engineering_context_from_sidebar() -> Tuple[Optional[VerifiedEngineeri
         exp_options = [e.name for e in EnvironmentalExposure]
         exp_choice = st.selectbox("Environmental Exposure", options=exp_options, index=exp_options.index("SEVERE_DEICING_SALTS"))
 
-        pe_verified = st.checkbox("Formally Validated by Licensed PE/SE", value=True)
-        pe_id = st.text_input("PE License ID", value="PE-CA-C88392")
+        pe_verified = st.checkbox(
+            "Formally Validated by Licensed PE/SE",
+            value=False,
+            help="Select only after actual independent professional verification.",
+        )
+        pe_id = st.text_input("PE License ID", value="", placeholder="Enter verified license ID")
+        has_pe_verification = bool(pe_verified and pe_id.strip())
+        if pe_verified and not has_pe_verification:
+            st.warning("Verification cannot be asserted without a PE/SE license ID.")
 
         use_demo_policy = st.checkbox(
             "🧪 Enable Research Demonstration Simulation Mode",
@@ -108,8 +118,8 @@ def build_engineering_context_from_sidebar() -> Tuple[Optional[VerifiedEngineeri
             defect_depth_mm=depth_mm if depth_mm > 0 else None,
             progression_rate=DefectProgressionState[prog_choice],
             exposure_conditions=EnvironmentalExposure[exp_choice],
-            is_verified_by_pe=pe_verified,
-            pe_license_id=pe_id if pe_verified else None,
+            is_verified_by_pe=has_pe_verification,
+            pe_license_id=pe_id.strip() if has_pe_verification else None,
         )
         return ctx, use_demo_policy
 
@@ -214,6 +224,8 @@ def main():
 
         if input_image_rgb is not None and (run_btn or "live_bundle" in st.session_state):
             if run_btn:
+                # Do not leave a prior inspection bundle available after a failed rerun.
+                st.session_state.pop("live_bundle", None)
                 with st.spinner("Executing Stage 1-4 pipeline on image..."):
                     try:
                         live_res = run_live_pipeline(
