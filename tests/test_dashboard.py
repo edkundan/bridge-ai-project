@@ -416,6 +416,26 @@ class TestDashboardIntegration(unittest.TestCase):
         self.assertTrue(s3["legacy_tier_deprecation"]["is_deprecated"])
         self.assertIn("deprecated", s3["legacy_tier_deprecation"]["warning"].lower())
 
+    def test_live_inference_requires_checkpoint(self):
+        """A missing checkpoint must never be interpreted as a defect-free scan."""
+        rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+        with self.assertRaisesRegex(ValueError, "requires a trained model checkpoint"):
+            run_live_pipeline(image_rgb=rgb, checkpoint_path=None)
+
+        with self.assertRaisesRegex(FileNotFoundError, "checkpoint not found"):
+            run_live_pipeline(image_rgb=rgb, checkpoint_path="/nonexistent/bridge-ai/model.pth")
+
+    def test_live_inference_model_error_fails_closed(self):
+        """A model load/inference failure must surface, not return zero masks."""
+        import tempfile
+        rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "invalid.pth"
+            ckpt.write_bytes(b"not a model checkpoint")
+            with patch("src.segmentation.predict.BridgeDefectPredictor", side_effect=RuntimeError("model load failed")):
+                with self.assertRaisesRegex(RuntimeError, "No inspection result was generated"):
+                    run_live_pipeline(image_rgb=rgb, checkpoint_path=str(ckpt))
+
     def test_empty_prediction_handling_reports_zero(self):
         """
         Regression test: Verify that an all-zero prediction correctly produces
